@@ -33,6 +33,7 @@ import java.util.TimeZone;
 import java.util.function.Consumer;
 import java.util.stream.Collectors;
 import javax.naming.directory.SearchControls;
+import javax.naming.ldap.LdapName;
 
 import org.keycloak.common.constants.KerberosConstants;
 import org.keycloak.component.ComponentModel;
@@ -370,6 +371,20 @@ public class LDAPUtils {
         q.setSearchScope(SearchControls.OBJECT_SCOPE);
         q.addReturningLdapAttribute(name + ";range=" + (ldapObject.getCurrentRange(name) + 1) + "-*");
         return q;
+    }
+
+    /**
+     * Reload an LDAP entry by DN (OBJECT_SCOPE) so deferred membership flushes see live member attributes.
+     */
+    public static LDAPObject loadLdapObjectAtDn(LDAPStorageProvider ldapProvider, LdapName dn, String... returningLdapAttributes) {
+        try (LDAPQuery q = new LDAPQuery(ldapProvider)) {
+            q.setSearchDn(dn);
+            q.setSearchScope(SearchControls.OBJECT_SCOPE);
+            for (String attr : returningLdapAttributes) {
+                q.addReturningLdapAttribute(attr);
+            }
+            return q.getFirstResult();
+        }
     }
 
     /**

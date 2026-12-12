@@ -17,13 +17,20 @@
 
 package org.keycloak.storage.ldap.mappers;
 
+import java.util.Collection;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.Map;
 import java.util.Set;
+import javax.naming.ldap.LdapName;
 
 import org.keycloak.models.AbstractKeycloakTransaction;
+import org.keycloak.models.GroupModel;
 import org.keycloak.models.ModelValidationException;
 import org.keycloak.storage.ldap.LDAPStorageProvider;
+import org.keycloak.storage.ldap.LDAPUtils;
 import org.keycloak.storage.ldap.idm.model.LDAPObject;
+import org.keycloak.storage.ldap.mappers.membership.MembershipType;
 
 import org.jboss.logging.Logger;
 
@@ -39,6 +46,8 @@ public class LDAPTransaction extends AbstractKeycloakTransaction {
 
     // Tracks the attributes updated in this transaction
     private final Set<String> updatedAttributes = new HashSet<>();
+
+    private final Map<String, PendingGroupMembership> pendingGroupMemberships = new LinkedHashMap<>();
 
     public LDAPTransaction(LDAPStorageProvider ldapProvider, LDAPObject ldapUser) {
         this.ldapProvider = ldapProvider;
@@ -59,12 +68,47 @@ public class LDAPTransaction extends AbstractKeycloakTransaction {
         if (!updatedAttributes.isEmpty()) {
             ldapProvider.getLdapIdentityStore().update(ldapUser);
         }
+
+        for (PendingGroupMembership pending : pendingGroupMemberships.values()) {
+            LDAPObject ldapGroup = LDAPUtils.loadLdapObjectAtDn(
+                    ldapProvider, pending.getGroupDn(), pending.getMembershipLdapAttribute());
+            if (ldapGroup == null) {
+                throw new ModelValidationException("LDAP group not found for DN " + pending.getGroupDn());
+            }
+            if (pending.getKind() == PendingGroupMembership.Kind.ADD) {
+                LDAPUtils.addMember(ldapProvider, pending.getMembershipType(), pending.getMembershipLdapAttribute(),
+                        pending.getMembershipUserLdapAttribute(), ldapGroup, pending.getLdapUser());
+            } else {
+                LDAPUtils.deleteMember(ldapProvider, pending.getMembershipType(), pending.getMembershipLdapAttribute(),
+                        pending.getMembershipUserLdapAttribute(), ldapGroup, pending.getLdapUser());
+            }
+        }
     }
 
 
     @Override
     protected void rollbackImpl() {
         logger.warn("Transaction rollback! Ignoring LDAP updates for object " + ldapUser.getDn());
+        pendingGroupMemberships.clear();
+    }
+
+    public PendingGroupMembership.Kind getPendingKind(String mapperId, LdapName groupDn) {
+        PendingGroupMembership pending = pendingGroupMemberships.get(PendingGroupMembership.pendingKey(mapperId, groupDn));
+        return pending == null ? null : pending.getKind();
+    }
+
+    public void removePendingMembership(String mapperId, LdapName groupDn) {
+        pendingGroupMemberships.remove(PendingGroupMembership.pendingKey(mapperId, groupDn));
+    }
+
+    public void setPendingMembership(PendingGroupMembership pending) {
+        pendingGroupMemberships.put(PendingGroupMembership.pendingKey(pending.getMapperId(), pending.getGroupDn()), pending);
+    }
+
+    public Collection<PendingGroupMembership> getPendingMemberships(String mapperId) {
+        return pendingGroupMemberships.values().stream()
+                .filter(p -> mapperId.equals(p.getMapperId()))
+                .toList();
     }
 
     /**
@@ -103,6 +147,55 @@ public class LDAPTransaction extends AbstractKeycloakTransaction {
      */
     public boolean isRequiredActionUpdated(String requiredActionName) {
         return updatedAttributes.contains("requiredAction(" + requiredActionName + ")");
+    }
+
+    /**
+     * Stage a join for LDAP_ONLY group membership with 4-state coalescing (per mapper and group DN).
+     */
+    public void stageJoinGroup(
+            String mapperId,
+            GroupModel kcGroup,
+            LdapName groupDn,
+            MembershipType membershipType,
+            String membershipLdapAttribute,
+            String membershipUserLdapAttribute,
+            LDAPObject ldapUser,
+            boolean rawLdapMember) {
+        PendingGroupMembership.Kind pending = getPendingKind(mapperId, groupDn);
+        if (pending == PendingGroupMembership.Kind.REMOVE) {
+            removePendingMembership(mapperId, groupDn);
+            return;
+        }
+        if (!rawLdapMember && pending != PendingGroupMembership.Kind.ADD) {
+            setPendingMembership(new PendingGroupMembership(mapperId, PendingGroupMembership.Kind.ADD, kcGroup, groupDn,
+                    membershipType, membershipLdapAttribute, membershipUserLdapAttribute, ldapUser));
+        }
+    }
+
+    /**
+     * Stage a leave for LDAP_ONLY group membership with 4-state coalescing (per mapper and group DN).
+     *
+     * @return true when a pending ADD was cancelled (no LDAP flush needed)
+     */
+    public boolean stageLeaveGroup(
+            String mapperId,
+            GroupModel kcGroup,
+            LdapName groupDn,
+            MembershipType membershipType,
+            String membershipLdapAttribute,
+            String membershipUserLdapAttribute,
+            LDAPObject ldapUser,
+            boolean rawLdapMember) {
+        PendingGroupMembership.Kind pending = getPendingKind(mapperId, groupDn);
+        if (pending == PendingGroupMembership.Kind.ADD) {
+            removePendingMembership(mapperId, groupDn);
+            return true;
+        }
+        if (rawLdapMember && pending != PendingGroupMembership.Kind.REMOVE) {
+            setPendingMembership(new PendingGroupMembership(mapperId, PendingGroupMembership.Kind.REMOVE, kcGroup, groupDn,
+                    membershipType, membershipLdapAttribute, membershipUserLdapAttribute, ldapUser));
+        }
+        return false;
     }
 
 }
